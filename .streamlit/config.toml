@@ -1,0 +1,16 @@
+[server]
+fileWatcherType = "none"
+
+[logger]
+level = "error"
+
+[theme]
+base = "dark"
+primaryColor = "#f5f3ec"
+backgroundColor = "#46433b"
+secondaryBackgroundColor = "#3a382f"
+textColor = "#f5f3ec"
+font = "sans serif"
+
+[client]
+showErrorDetails = false
