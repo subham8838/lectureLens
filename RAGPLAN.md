@@ -1,413 +1,1015 @@
-# YT Lecture RAG — Build Spec
+# LectureLens — RAG Architecture & Complete Working Plan
 
-Paste this whole file into Claude Code as the project brief. It contains the architecture,
-the exact module contracts, every non-obvious failure mode, and the phase order.
+## 1. What is LectureLens RAG?
 
----
+LectureLens uses Retrieval-Augmented Generation (RAG) to answer student questions using information from YouTube lectures and uploaded PDF notes.
 
-## 1. What we're building
+Instead of asking an LLM to answer only from its existing knowledge, LectureLens first searches the student's learning material, retrieves the most relevant sections, and then provides those sections to an LLM to generate an answer.
 
-A retrieval system over my own YouTube DSA playlist. A student asks a question in plain
-Hinglish/English, and gets back an answer **plus clickable links that jump to the exact
-second in the exact lecture where I explained it**.
+The system has two main data-ingestion pipelines:
 
-```
-"bhai memoization aur tabulation ka difference kahan explain kiya hai?"
+1. **YouTube RAG:** Converts lecture audio into timestamped text, creates embeddings, and stores them in Qdrant.
+2. **PDF RAG:** Extracts text from PDF pages, divides it into smaller chunks, creates embeddings, and stores them in the same Qdrant collection.
 
-→ Answer: 3-4 lines, grounded only in what I actually said
-→ Sources:
-   [1] DP Lecture 3 — Memoization Deep Dive        @ 12:04   ▸ jump
-   [2] DP Lecture 5 — Tabulation Recipe            @ 04:31   ▸ jump
-   [3] DP Lecture 5 — Tabulation Recipe            @ 21:47   ▸ jump
-```
-
-**The differentiator is timestamp-level retrieval.** Every generic RAG demo returns a blob
-of text. This returns a *place in a video*. That's the product, and that's the demo moment.
-
-Two phases: working local CLI first, then a deployed web app students can actually use.
+Both pipelines eventually use a shared retrieval and answer-generation system.
 
 ---
 
-## 2. Stack
+# 2. Complete RAG Architecture
 
-| Layer | Choice | Why this one |
-|---|---|---|
-| Playlist + audio | `yt-dlp` (Python API, not subprocess) | Only thing that reliably survives YouTube changes |
-| Audio transcode | `ffmpeg` (via yt-dlp postprocessor) | Whisper wants 16kHz mono WAV |
-| Transcription | `mlx-whisper` w/ `whisper-large-v3` | Apple-Silicon-native, ~3-4x faster than openai-whisper on M4 |
-| Transcription fallback | `faster-whisper` (CTranslate2) | For non-Mac / CI |
-| Chunking | Custom (time-window based) | LangChain-style text splitters destroy timestamps — see §6.1 |
-| Embeddings (local) | `sentence-transformers` + `BAAI/bge-m3` | Multilingual, handles code-switched Hinglish; 1024-dim |
-| Embeddings (deploy) | Gemini `text-embedding-004` | 768-dim, no 2.2GB model on the server |
-| Vector store | `chromadb` (PersistentClient) | Zero-setup local, metadata filtering, good enough at this scale |
-| LLM | Gemini `gemini-2.0-flash` (default), Anthropic or Ollama swappable | Free tier, fast, fine for grounded summarisation |
-| API (Phase 3) | `FastAPI` + `uvicorn` | |
-| Frontend (Phase 3) | Single HTML page + YouTube IFrame API | `player.seekTo()` = in-page jumping, no page reload |
-| CLI | `typer` + `rich` | Progress bars matter — transcription is slow and you'll be staring at it |
-
-```
-pip install yt-dlp mlx-whisper chromadb sentence-transformers \
-            google-generativeai fastapi uvicorn typer rich
-brew install ffmpeg
+```text
+                    LECTURELENS
+                         |
+             +-----------+-----------+
+             |                       |
+        YOUTUBE INPUT             PDF INPUT
+             |                       |
+       YouTube URL                PDF Upload
+             |                       |
+       yt-dlp                     pypdf
+             |                       |
+      Video Metadata            Text Extraction
+             |                       |
+      Audio Download             Page-wise Text
+             |                       |
+      faster-whisper             PDF Chunking
+        large-v3                  1000 chars
+             |                    150 overlap
+      Timestamped                     |
+       Transcript                      |
+             |                         |
+      Time-based Chunking               |
+       75 seconds                       |
+       15 sec overlap                   |
+             |                         |
+             +------------+------------+
+                          |
+                    Text Chunks
+                          |
+                  SentenceTransformers
+                  Embedding Model
+                          |
+                     Embeddings
+                          |
+                       Qdrant
+                  Vector Database
+                          |
+                 Student's Question
+                          |
+                  Query Normalization
+                          |
+                  Query Embedding
+                          |
+                 Qdrant Similarity
+                      Search
+                          |
+                 Relevant Top-K Chunks
+                          |
+                   Distance Filter
+                          |
+                  Context Construction
+                          |
+                    LLM (Groq /
+                       Gemini)
+                          |
+                 Grounded Answer
+                          |
+             YouTube Timestamp / PDF Page
 ```
 
 ---
 
-## 3. Directory layout
+# 3. YouTube RAG Pipeline — From Video to Knowledge
 
-```
-yt-rag/
-├── ytrag/
-│   ├── __init__.py
-│   ├── config.py        # all tunables, env-driven
-│   ├── playlist.py      # playlist -> Video[], Video -> audio wav
-│   ├── transcribe.py    # audio -> Segment[], cached to JSON
-│   ├── chunk.py         # Segment[] -> Chunk[] (time windows)
-│   ├── embed.py         # pluggable embedder (local | gemini)
-│   ├── index.py         # ChromaDB upsert + query
-│   ├── answer.py        # retrieve -> grounded answer + citations
-│   ├── evaluate.py      # golden-set retrieval hit rate
-│   └── cli.py           # typer entrypoint
-├── api/
-│   ├── main.py          # FastAPI (Phase 3)
-│   └── static/index.html
-├── eval/golden.json
-├── requirements.txt
-└── README.md
+This is the main ingestion pipeline. It transforms a YouTube lecture into searchable knowledge.
+
+## Step 1: YouTube URL Input
+
+The user or administrator provides a YouTube video or playlist URL.
+
+Example:
+
+```text
+https://www.youtube.com/watch?v=VIDEO_ID
 ```
 
-Runtime data lives outside the repo, in `~/.ytrag/`:
+LectureLens uses `yt-dlp` to communicate with YouTube and retrieve video information.
 
-```
+The application extracts:
+
+- Video ID
+- Video title
+- Video duration
+- Video URL
+
+For playlists, `yt-dlp` lists the videos and their metadata before processing each video individually.
+
+**Technology:** `yt-dlp` Python library.
+
+**Important:** `yt-dlp` is responsible for downloading and extracting media information. It does not perform speech recognition.
+
+## Step 2: Audio Extraction and Download
+
+After identifying the video, LectureLens downloads its best available audio stream.
+
+The audio is stored temporarily:
+
+```text
 ~/.ytrag/
-├── audio/        # <video_id>.wav — DELETABLE, regenerable
-├── transcripts/  # <video_id>.json — PRECIOUS, never delete (hours of GPU time)
-└── chroma/       # vector store — regenerable from transcripts in minutes
+    audio/
+        VIDEO_ID.m4a
 ```
 
-That split matters. Transcripts are the expensive artifact. Everything downstream of them
-is cheap to rebuild, which is why changing your mind about embedding models later costs
-nothing.
+The current implementation does not use a separate FFmpeg command to convert the audio into WAV.
 
----
+Instead:
 
-## 4. Data model
+1. `yt-dlp` downloads the original audio stream, usually M4A or WebM.
+2. The downloaded audio file is passed directly to faster-whisper.
+3. faster-whisper uses its PyAV-based decoding support to read the audio.
 
-```python
-@dataclass
-class Video:
-    video_id: str          # "dQw4w9WgXcQ"
-    title: str
-    duration: int          # seconds
+This avoids generating large intermediate WAV files.
 
-@dataclass
-class Segment:             # raw Whisper output
-    start: float
-    end: float
-    text: str
+**Technology:** `yt-dlp` + PyAV audio decoding through faster-whisper.
 
-@dataclass
-class Chunk:               # what actually gets embedded
-    chunk_id: str          # f"{video_id}:{int(start_sec)}"  — stable, enables upsert
-    video_id: str
-    video_title: str
-    start_sec: int
-    end_sec: int
-    text: str
+## Step 3: Speech-to-Text (Transcription)
 
-    @property
-    def url(self) -> str:
-        return f"https://www.youtube.com/watch?v={self.video_id}&t={self.start_sec}s"
+A downloaded audio file cannot be directly searched by a text-based RAG system.
 
-    @property
-    def timestamp(self) -> str:   # "12:04" / "1:12:04"
-        ...
-```
+Therefore, LectureLens converts the spoken lecture into text.
 
-**Chroma metadata may only contain `str`, `int`, `float`, `bool`.** No `None`, no lists,
-no nested dicts. It fails at insert time with an unhelpful error. Coerce everything.
+It uses:
 
----
+**Model:** `faster-whisper` with `large-v3`
 
-## 5. Module contracts
+**Inference engine:** CTranslate2
 
-### `config.py`
-```python
-from pathlib import Path
-import os
+The model processes the audio and generates transcript segments.
 
-ROOT = Path(os.getenv("YTRAG_ROOT", Path.home() / ".ytrag"))
-AUDIO_DIR, TRANSCRIPT_DIR, CHROMA_DIR = ROOT/"audio", ROOT/"transcripts", ROOT/"chroma"
-for d in (AUDIO_DIR, TRANSCRIPT_DIR, CHROMA_DIR):
-    d.mkdir(parents=True, exist_ok=True)
+Each segment contains:
 
-WHISPER_BACKEND = os.getenv("YTRAG_WHISPER", "mlx")            # mlx | faster
-WHISPER_MODEL   = os.getenv("YTRAG_WHISPER_MODEL", "mlx-community/whisper-large-v3-mlx")
-WHISPER_LANG    = os.getenv("YTRAG_WHISPER_LANG", "en")        # see §6.0 — TEST THIS FIRST
+- Start time
+- End time
+- Recognized text
 
-CHUNK_SECONDS         = int(os.getenv("YTRAG_CHUNK_SECONDS", 75))
-CHUNK_OVERLAP_SECONDS = int(os.getenv("YTRAG_CHUNK_OVERLAP", 15))
+Example:
 
-EMBED_BACKEND = os.getenv("YTRAG_EMBED", "local")              # local | gemini
-EMBED_MODEL   = os.getenv("YTRAG_EMBED_MODEL", "BAAI/bge-m3")
-LLM_BACKEND   = os.getenv("YTRAG_LLM", "gemini")               # gemini | anthropic | ollama
-COLLECTION    = os.getenv("YTRAG_COLLECTION", "dsa_lectures")
-TOP_K         = int(os.getenv("YTRAG_TOP_K", 6))
-MAX_DISTANCE  = float(os.getenv("YTRAG_MAX_DISTANCE", 0.75))   # see §6.5
-```
-
-### `playlist.py`
-```python
-def list_playlist(playlist_url: str) -> list[Video]
-def download_audio(video: Video, force: bool = False) -> Path   # -> ~/.ytrag/audio/<id>.wav
-```
-Reference implementation:
-```python
-def list_playlist(playlist_url: str) -> list[Video]:
-    import yt_dlp
-    opts = {"extract_flat": "in_playlist", "quiet": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(playlist_url, download=False)
-    return [
-        Video(video_id=e["id"], title=e.get("title") or e["id"],
-              duration=int(e.get("duration") or 0))
-        for e in (info.get("entries") or []) if e and e.get("id")
-    ]
-
-def download_audio(video: Video, force: bool = False) -> Path:
-    import yt_dlp
-    out = AUDIO_DIR / f"{video.video_id}.wav"
-    if out.exists() and not force:
-        return out
-    opts = {
-        "format": "bestaudio/best",
-        "outtmpl": str(AUDIO_DIR / f"{video.video_id}.%(ext)s"),
-        "quiet": True, "no_warnings": True,
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "wav"}],
-        "postprocessor_args": ["-ar", "16000", "-ac", "1"],
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([video.url])
-    return out
-```
-`extract_flat` is deliberate — it lists 40 videos in one request instead of 40.
-
-### `transcribe.py`
-```python
-def transcribe(video: Video, force: bool = False) -> list[Segment]
-```
-- **Check `TRANSCRIPT_DIR/<video_id>.json` first and return early.** This is the single most
-  important line in the codebase. Re-transcribing a 40-video playlist by accident costs hours.
-- Write the JSON atomically (temp file + `os.replace`), so a Ctrl-C mid-write doesn't leave
-  a corrupt half-transcript that the cache check then happily trusts forever.
-- Store `{"video_id", "title", "language", "model", "segments": [...]}` — record which model
-  and language produced it, so you can tell later which files need redoing.
-- mlx call:
-  ```python
-  import mlx_whisper
-  r = mlx_whisper.transcribe(
-      str(audio_path),
-      path_or_hf_repo=WHISPER_MODEL,
-      language=WHISPER_LANG,
-      condition_on_previous_text=False,   # see §6.2
-      verbose=False,
-  )
-  segments = [Segment(s["start"], s["end"], s["text"].strip()) for s in r["segments"]]
-  ```
-- After a successful transcript write, delete the WAV. 16kHz mono is ~115 MB/hour of video;
-  a 40-lecture playlist will quietly eat 40-50 GB.
-
-### `chunk.py`
-```python
-def chunk_segments(video: Video, segments: list[Segment]) -> list[Chunk]
-```
-Greedy time-window merge:
-- Accumulate segments until `end - window_start >= CHUNK_SECONDS`, emit a Chunk.
-- Start the next window at `end - CHUNK_OVERLAP_SECONDS`, backing up to the nearest
-  segment boundary — **never split a segment**.
-- Drop chunks with fewer than ~15 words (intros, "toh chaliye shuru karte hain").
-- Prefix the chunk text with the video title before embedding:
-  `f"{video.title}\n\n{body}"`. Cheap trick, meaningfully improves retrieval, because a
-  chunk from minute 34 often doesn't restate what topic it's about.
-
-### `embed.py`
-```python
-class Embedder(Protocol):
-    dim: int
-    def embed_documents(self, texts: list[str]) -> list[list[float]]
-    def embed_query(self, text: str) -> list[float]
-
-def get_embedder() -> Embedder    # dispatch on EMBED_BACKEND
-```
-- Local: `SentenceTransformer(EMBED_MODEL)`, `normalize_embeddings=True`, batch 32.
-- bge-m3 needs **no** instruction prefix. (bge-*-en-v1.5 does — `"Represent this sentence
-  for searching relevant passages: "` on the query only. If you ever switch models, check.)
-- Gemini: `task_type="retrieval_document"` for chunks, `"retrieval_query"` for queries.
-  Using the wrong task_type silently degrades results — no error, just worse answers.
-
-### `index.py`
-```python
-def get_collection()
-def upsert_chunks(chunks: list[Chunk]) -> None
-def search(query: str, top_k: int = TOP_K, video_id: str | None = None) -> list[tuple[Chunk, float]]
-def stats() -> dict
-```
-- Use `collection.upsert(...)`, not `.add(...)`. With `chunk_id` as the ID, re-ingesting is
-  idempotent instead of producing duplicates.
-- Name the collection to include the embedding dim: `f"{COLLECTION}_{embedder.dim}"`.
-  Chroma throws a dimension-mismatch error if you switch models against the same collection;
-  this sidesteps it and lets local and deploy indexes coexist.
-- Upsert in batches of ~500.
-
-### `answer.py`
-```python
-def answer(question: str, top_k: int = TOP_K) -> dict
-# -> {"answer": str, "citations": [{"title","timestamp","url","start_sec","video_id"}], "grounded": bool}
-```
-Prompt shape:
-```
-You are answering using ONLY the transcript excerpts below, which come from
-Pratyush's DSA lectures. The transcripts are auto-generated and may contain
-minor errors — read past obvious mis-transcriptions of technical terms.
-
-Rules:
-- Answer only from the excerpts. If they don't cover it, say exactly:
-  "Ye topic in lectures me cover nahi hua."
-- Cite with [1], [2] inline.
-- Match the language of the question (Hinglish question -> Hinglish answer).
-- 4-6 sentences max.
-
-EXCERPTS
-[1] "DP Lecture 3" @ 12:04
-<text>
-[2] ...
-
-QUESTION: <question>
-```
-Then map `[n]` back to the chunk to build the citation list — **only include citations the
-model actually referenced**, so students don't see three links where only one is relevant.
-
-### `evaluate.py`
-```python
-def run_eval(path="eval/golden.json") -> dict   # {"hit_rate_at_5": 0.87, "misses": [...]}
-```
-`eval/golden.json` is 15-20 hand-written entries:
 ```json
-[{"q": "memoization vs tabulation kya difference hai?",
-  "expect_video_id": "abc123", "expect_around_sec": 724, "tolerance_sec": 120}]
+[
+  {
+    "start": 10.5,
+    "end": 16.2,
+    "text": "Today we will understand dynamic programming."
+  },
+  {
+    "start": 16.2,
+    "end": 23.8,
+    "text": "Dynamic programming is used to solve overlapping subproblems."
+  }
+]
 ```
-A hit = the expected video appears in top-5 **and** at least one returned chunk overlaps
-`expect_around_sec ± tolerance`. This takes 30 minutes to write and is the only way to tell
-whether a change actually improved retrieval or just felt better on the one query you kept
-testing. It's also a real number you can put on camera.
 
-### `cli.py`
+These timestamps are important because LectureLens must identify not only what the lecturer explained but also where it was explained.
+
+### How transcription is optimized
+
+The current implementation includes:
+
+- Batched inference with a default batch size of 8.
+- Voice Activity Detection (VAD) to filter silent regions.
+- Beam search with a default beam size of 5.
+- Automatic device selection between CUDA and CPU.
+- CPU `int8` fallback if CUDA inference fails.
+
+The language is configurable through `YTRAG_WHISPER_LANG`.
+
+The default is `en`, but the language should be tested against the actual Hinglish lecture content before indexing a full playlist.
+
+**Output:** Timestamped transcript segments.
+
+## Step 4: Transcript Caching
+
+Transcription is the expensive stage of the pipeline.
+
+LectureLens saves the transcript as JSON:
+
+```text
+~/.ytrag/
+    transcripts/
+        VIDEO_ID.json
 ```
-ytrag ingest --playlist <URL> [--limit N] [--skip-transcribe]
-ytrag ask "question"
-ytrag reindex                  # re-chunk + re-embed from cached transcripts, no re-transcription
-ytrag stats
-ytrag eval
+
+The cached transcript stores:
+
+- Video ID
+- Video title
+- Language
+- Transcription model
+- Video duration
+- Transcript segments
+- Segment start and end times
+
+Before starting transcription, LectureLens checks whether a valid transcript already exists.
+
+If it exists, the system reuses it instead of downloading and transcribing the same video again.
+
+The transcript is written through a temporary file and atomically renamed after completion. This protects the cache from incomplete JSON files if the process stops unexpectedly.
+
+After a successful transcription, the temporary audio file is deleted unless audio retention is requested.
+
+**Why caching matters:** Changing the chunk size or embedding model should not require transcribing the entire playlist again.
+
+## Step 5: Timestamp-Based Chunking
+
+A complete lecture transcript may contain thousands of segments.
+
+Sending the entire transcript to an LLM for every question would be inefficient and would exceed practical context limits.
+
+Therefore, LectureLens divides the transcript into smaller chunks.
+
+The current implementation uses a custom time-based chunking algorithm rather than a generic character-based text splitter.
+
+Default configuration:
+
+| Setting | Value |
+|---|---:|
+| Chunk duration | 75 seconds |
+| Chunk overlap | 15 seconds |
+| Minimum words | 15 |
+
+Example:
+
+```text
+Video: Dynamic Programming Lecture
+
+Chunk 1:
+00:00 - 01:15
+Introduction to dynamic programming
+
+Chunk 2:
+01:00 - 02:15
+Overlapping subproblems and optimal substructure
+
+Chunk 3:
+02:00 - 03:15
+Memoization and recursion
 ```
-`ingest` per video: download audio → transcribe (cached) → delete wav → chunk → upsert.
-Wrap it so one failing video logs and continues instead of killing a 3-hour run.
+
+The example illustrates the overlapping time windows; actual chunk boundaries follow transcript segment boundaries.
+
+### Why overlap is needed
+
+Suppose a lecturer starts explaining memoization near the end of one chunk and finishes the explanation in the next chunk.
+
+Without overlap, the explanation may be divided into two incomplete pieces.
+
+Overlap allows the next chunk to retain some of the previous chunk's context.
+
+### Additional chunk processing
+
+LectureLens also:
+
+- Preserves complete transcript segments instead of splitting them arbitrarily.
+- Ignores chunks with fewer than the minimum number of words.
+- Detects repetitive transcript output and removes suspicious chunks.
+- Adds the video title to the beginning of each chunk.
+
+Example of the final chunk:
+
+```text
+Dynamic Programming Lecture
+
+Dynamic programming is a technique used to solve
+problems by breaking them into overlapping
+subproblems...
+```
+
+Each chunk retains its video ID, title, start time, and end time.
+
+**Output:** Timestamp-aware text chunks.
+
+## Step 6: Text Embedding Generation
+
+After chunking, each text chunk is converted into a numerical vector called an embedding.
+
+An embedding represents the semantic meaning of the text.
+
+For example:
+
+```text
+"Explain dynamic programming"
+```
+
+and
+
+```text
+"What is DP and why do we use it?"
+```
+
+may produce vectors that are close to each other because their meanings are similar.
+
+LectureLens uses:
+
+**Library:** `sentence-transformers`
+
+**Current configuration default:** `all-MiniLM-L6-v2`
+
+**Alternative supported model:** `BAAI/bge-m3`
+
+The embedding model is configurable through:
+
+```env
+YTRAG_EMBED_MODEL=all-MiniLM-L6-v2
+```
+
+The current default produces 384-dimensional vectors. BGE-M3 produces 1024-dimensional vectors.
+
+The system normalizes the generated embeddings before storing them.
+
+Conceptually:
+
+```text
+Text Chunk
+    |
+SentenceTransformer
+    |
+Numerical Vector
+    |
+Qdrant
+```
+
+Example (illustrative only):
+
+```text
+"Dynamic programming uses overlapping subproblems"
+
+        |
+        v
+
+[0.12, -0.45, 0.87, 0.21, ...]
+```
+
+The actual vector contains 384 or 1024 dimensions, depending on the selected model.
+
+**Important:** The same embedding model must be used for indexing documents and embedding incoming questions. Mixing vectors from incompatible models would damage retrieval.
+
+## Step 7: Store Embeddings in Qdrant
+
+Once embeddings are generated, LectureLens stores them in Qdrant.
+
+**Vector database:** Qdrant
+
+Qdrant stores two important things:
+
+1. The numerical embedding vector.
+2. The original chunk text and its metadata.
+
+A stored video record contains information such as:
+
+```json
+{
+  "chunk_id": "VIDEO_ID:75",
+  "video_id": "VIDEO_ID",
+  "video_title": "Dynamic Programming Lecture",
+  "start_sec": 75,
+  "end_sec": 150,
+  "text": "Lecture title and transcript text...",
+  "source_type": "video"
+}
+```
+
+The actual Qdrant point also contains the vector.
+
+LectureLens uses cosine similarity to compare vectors.
+
+It also generates deterministic point IDs from chunk IDs. This allows an existing chunk to be overwritten during re-ingestion instead of creating duplicates.
+
+The collection name includes the embedding dimension, so different embedding configurations can have separate collections.
+
+**Storage result:** The lecture is now searchable using semantic similarity.
 
 ---
 
-## 6. Failure modes — read before writing code
+# 4. PDF RAG Pipeline — From Notes to Knowledge
 
-### 6.0 The Whisper language flag (do this first, before anything else)
-The lectures are Hinglish. `language="hi"` gives Devanagari output; `language="en"` gives
-romanised/translated output. These produce *very* different retrieval behaviour, because
-student queries will be romanised Hinglish or English.
+The PDF pipeline follows the same overall RAG concept, but the extraction and chunking stages are different.
 
-**Before ingesting the playlist:** transcribe ONE lecture both ways and read 2-3 minutes of
-each. Check specifically what happens to technical terms — memoization, adjacency list,
-time complexity, subproblem, DP table. Whichever keeps those clean, wins. My expectation is
-`"en"`, but verify — this decision is baked into hours of compute afterwards.
+A PDF does not have audio timestamps. Therefore, LectureLens uses page numbers to identify the source of an answer.
 
-### 6.1 Don't use a generic text splitter
-`RecursiveCharacterTextSplitter` and friends operate on a concatenated string and throw
-away timestamps. The timestamp *is* the product here. Chunk on the segment list, in the
-time domain. This is why `chunk.py` is hand-written.
+## Step 1: PDF Upload
 
-### 6.2 Whisper loop hallucinations
-On silence, music stings, or long pauses Whisper repeats the previous phrase over and over.
-`condition_on_previous_text=False` cuts most of it. Also post-filter: if a chunk is >60%
-one repeated sentence, drop it. These chunks are retrieval poison — they match everything
-and say nothing.
+The student uploads a PDF containing study notes.
 
-### 6.3 Chunk size
-75s ≈ 180-220 words of speech, which is roughly one explained idea. Too small (20s) and
-chunks lack context; too big (5 min) and the timestamp lands you before the relevant part
-and the student has to hunt. If you tune this, re-run `eval` — don't eyeball it.
+Example:
 
-### 6.4 The timestamp should land slightly early
-Retrieval hits the chunk containing the answer, but the explanation usually *starts* just
-before. Subtract 5 seconds from `start_sec` when building the URL (floor at 0). Small thing,
-noticeably better feel.
+```text
+Operating_System_Notes.pdf
+```
 
-### 6.5 Ungrounded answers will destroy the demo
-Gemini knows DSA perfectly well. If retrieval returns junk, it will answer from its own
-knowledge and cheerfully attach your timestamps to it — the student clicks and you're
-talking about something else. That is worse than saying "cover nahi hua".
+## Step 2: Text Extraction
 
-Two guards: drop results with `distance > MAX_DISTANCE`, and if nothing survives, return the
-refusal without calling the LLM at all. Tune `MAX_DISTANCE` against the golden set.
+LectureLens uses:
 
-### 6.6 Idempotency
-Everything must be safe to re-run. Cached transcripts, `upsert` not `add`, resume on
-partial failure. You *will* re-run this many times.
+**Library:** `pypdf`
 
-### 6.7 Deploy-time embedding swap is free
-bge-m3 is ~2.2GB — it won't fit a free hosting tier. For deploy set `YTRAG_EMBED=gemini`
-and run `ytrag reindex`. Because transcripts are cached, that's a few minutes of embedding,
-not hours of re-transcription. Dimension differs (1024 vs 768), which is exactly why the
-collection name carries the dim.
+It reads the PDF page by page and extracts available text.
+
+Conceptually:
+
+```text
+PDF File
+   |
+   v
+pypdf
+   |
+   v
+Page 1 → Extracted Text
+Page 2 → Extracted Text
+Page 3 → Extracted Text
+```
+
+The extracted text retains its page number.
+
+**Current limitation:** This implementation uses text extraction, not OCR. Scanned pages or image-only pages without extractable text are skipped.
+
+Pages containing fewer than 50 characters are also ignored.
+
+## Step 3: PDF Chunking
+
+The extracted text is divided into smaller chunks.
+
+Current configuration:
+
+| Setting | Value |
+|---|---:|
+| Chunk size | 1000 characters |
+| Overlap | 150 characters |
+| Minimum extracted page text | 50 characters |
+
+Example:
+
+```text
+Operating_System_Notes.pdf
+
+Page 1:
+Chunk 1
+Chunk 2
+
+Page 2:
+Chunk 1
+Chunk 2
+```
+
+The chunker tries to split at word boundaries rather than cutting words in half.
+
+Every chunk retains:
+
+- PDF filename
+- Page number
+- Chunk number
+- Extracted text
+- Source type: `pdf`
+
+Example:
+
+```text
+Operating_System_Notes.pdf p.5
+
+A process is a program in execution...
+```
+
+## Step 4: PDF Embeddings
+
+PDF chunks use the same SentenceTransformer embedding model as YouTube chunks.
+
+```text
+PDF Chunk
+    |
+    v
+SentenceTransformer
+    |
+    v
+Embedding Vector
+```
+
+This means both PDF and video content can be searched using the same embedding and vector database infrastructure.
+
+## Step 5: Store PDF Chunks in Qdrant
+
+PDF chunks are stored in the same Qdrant collection as video chunks.
+
+However, the payload identifies the source:
+
+```json
+{
+  "chunk_id": "pdf:Operating_System_Notes.pdf:5:0",
+  "source_type": "pdf",
+  "file_name": "Operating_System_Notes.pdf",
+  "page_no": 5,
+  "text": "Extracted notes text..."
+}
+```
+
+This allows LectureLens to filter retrieval results by source type or filename.
+
+**Result:** The uploaded PDF becomes searchable knowledge.
 
 ---
 
-## 7. Phase order
+# 5. Question Answering — How RAG Actually Works
 
-**Phase 0 — one video, end to end (do not skip).**
-Run the language test from §6.0. Then take a single lecture all the way through:
-download → transcribe → chunk → embed → ask one question → click the link and confirm it
-lands on the right moment. Every architectural mistake shows up here for the price of one
-video instead of forty.
+The ingestion pipeline prepares the knowledge base. The retrieval pipeline uses it to answer student questions.
 
-**Phase 1 — full playlist ingest.** Progress bar, per-video error handling, resume support.
-Write down wall-clock time per lecture-hour; you'll want that number for the video.
+This process happens whenever a student asks a question.
 
-**Phase 2 — query CLI + golden-set eval.** `rich` output with clickable terminal links.
-Get a hit-rate number.
+## Step 1: Student Asks a Question
 
-**Phase 3 — web UI.** FastAPI `POST /ask` returning the `answer()` dict, plus a single HTML
-page. Use the YouTube IFrame API so citations call `player.seekTo(start_sec, true)` and jump
-*inside the embedded player* rather than opening a new tab. That in-page seek is the moment
-that makes people go "wait, how".
+Example:
 
-**Phase 4 — deploy.** `YTRAG_EMBED=gemini`, `reindex`, ship to Render/Railway/Fly with the
-Chroma dir persisted (or swap to hosted Qdrant if it outgrows a volume). Rate-limit `/ask`
-and cap question length before it's public.
+```text
+"Bhai dynamic programming kya hota hai?"
+```
+
+The question can be in English or Roman Hinglish.
+
+## Step 2: Query Normalization
+
+Before generating an embedding, LectureLens cleans unnecessary filler words from the question.
+
+For example:
+
+```text
+Original:
+"stack kya hota hai"
+
+Normalized:
+"stack"
+```
+
+Another example:
+
+```text
+Original:
+"push aur pop ka time complexity kya hai"
+
+Normalized:
+"push pop time complexity"
+```
+
+This is particularly useful because the current default embedding model is English-focused. Removing unnecessary Hinglish words can help the topic terms match English lecture transcripts.
+
+## Step 3: Query Embedding
+
+The normalized question is converted into a vector using the same embedding model used during ingestion.
+
+```text
+Student Question
+       |
+       v
+Query Normalization
+       |
+       v
+SentenceTransformer
+       |
+       v
+Query Vector
+```
+
+## Step 4: Semantic Search in Qdrant
+
+The query vector is sent to Qdrant.
+
+Qdrant compares the query vector with stored document vectors using cosine similarity.
+
+The system retrieves an expanded candidate set before ranking the final results.
+
+Current retrieval settings:
+
+| Setting | Default |
+|---|---:|
+| Final Top-K | 6 |
+| Candidate search | max(Top-K × 4, 20) |
+| Distance metric | Cosine |
+| Maximum distance | 0.60 |
+
+A lower cosine distance indicates a closer semantic match.
+
+For example:
+
+```text
+Student Question:
+"What is dynamic programming?"
+
+Retrieved results:
+
+1. DP Introduction — 00:45
+2. Overlapping Subproblems — 03:20
+3. Memoization — 06:15
+4. Tabulation — 09:40
+```
+
+These are illustrative results, not actual retrieval output.
+
+For PDF-only searches, the system applies a `source_type=pdf` filter and can additionally restrict retrieval to one filename.
+
+## Step 5: Title-Based Re-ranking
+
+Vector similarity is not the only factor used to rank results.
+
+LectureLens also checks whether meaningful words in the student's question appear in the lecture title.
+
+For example:
+
+```text
+Question:
+"number of islands algorithm"
+
+Lecture A:
+Graph Problems — Number of Islands
+
+Lecture B:
+ASCII Values and Strings
+```
+
+If both have similar semantic scores, the title match helps the relevant lecture rank higher.
+
+The implementation applies a configurable title boost to the cosine distance.
+
+This improves retrieval when the topic is clearly mentioned in the lecture title.
+
+## Step 6: Relevance Filtering
+
+Not every retrieved chunk should be passed to the LLM.
+
+LectureLens removes results whose cosine distance is above the configured maximum distance.
+
+Current default:
+
+```env
+YTRAG_MAX_DISTANCE=0.6
+```
+
+If no chunks survive the filter, LectureLens returns a refusal response without calling the LLM.
+
+For example:
+
+```text
+Ye topic in lectures me cover nahi hua.
+```
+
+For PDF notes:
+
+```text
+Ye topic tumhare notes me cover nahi hua.
+```
+
+This prevents the application from generating an answer without supporting material.
+
+## Step 7: Context Construction
+
+The retrieved chunks are converted into a structured context.
+
+For YouTube:
+
+```text
+[1] "Dynamic Programming Lecture" @ 03:20
+
+Transcript excerpt...
+
+[2] "DP Basics Lecture" @ 06:15
+
+Transcript excerpt...
+```
+
+For PDF:
+
+```text
+[1] "Operating_System_Notes.pdf" p.5
+
+Extracted notes excerpt...
+
+[2] "Operating_System_Notes.pdf" p.8
+
+Extracted notes excerpt...
+```
+
+The system includes the source information alongside the retrieved text.
+
+This is important because the LLM needs both the information and the source location to generate citations.
+
+## Step 8: LLM Answer Generation
+
+The retrieved context and student's question are sent to the configured LLM.
+
+LectureLens supports:
+
+- Groq
+- Gemini
+
+The current configuration selects the backend according to available API keys, unless explicitly overridden.
+
+Configured default model names:
+
+| Provider | Default model |
+|---|---|
+| Groq | `openai/gpt-oss-120b` |
+| Gemini | `gemini-2.0-flash` |
+
+The model is instructed to:
+
+1. Answer using only the retrieved excerpts.
+2. Avoid adding information from its general knowledge.
+3. Match the language of the question for YouTube answers.
+4. Use simple Roman Hinglish for PDF answers unless the question is in English.
+5. Cite the retrieved excerpts using numbered references.
+6. Refuse to answer when the provided excerpts do not cover the topic.
+
+Example:
+
+Student:
+
+```text
+"What is memoization?"
+```
+
+Retrieved context:
+
+```text
+[1] DP Lecture @ 05:30
+
+Memoization stores the result of an already
+calculated subproblem so that it does not need
+to be calculated again.
+```
+
+Generated answer:
+
+```text
+Memoization ek technique hai jisme hum
+already calculated subproblem ka result
+store kar lete hain.
+
+Isse same calculation baar-baar karne ki
+zarurat nahi padti. [1]
+```
+
+## Step 9: Citation Generation
+
+The answer generator extracts the citation references actually used by the LLM.
+
+It then maps those references back to the original chunks.
+
+For YouTube:
+
+- Video title
+- Video ID
+- Timestamp
+- YouTube URL
+
+For PDF:
+
+- PDF filename
+- Page number
+
+YouTube citation links rewind the chunk's starting point by five seconds by default.
+
+This helps students start watching slightly before the retrieved explanation begins.
+
+Example:
+
+```text
+Answer:
+Memoization stores previously calculated results. [1]
+
+Source:
+Dynamic Programming Lecture
+▶ 05:25
+```
+
+For PDF:
+
+```text
+Source:
+Operating_System_Notes.pdf
+Page 5
+```
+
+The application does not treat an answer without valid citations as grounded.
 
 ---
 
-## 8. Definition of done (Phase 2)
+# 6. How LectureLens Prevents Incorrect Answers
 
-- [ ] Language flag decided with evidence, not vibes
-- [ ] `ingest` on the full playlist survives a video failing mid-run
-- [ ] Re-running `ingest` re-transcribes nothing and duplicates nothing
-- [ ] `reindex` rebuilds the vector store from cached transcripts alone
-- [ ] An out-of-syllabus question ("React hooks kaise kaam karte hain?") returns the refusal,
-      not a confident answer with fake timestamps
-- [ ] `eval` prints a hit-rate and lists its misses
-- [ ] Every citation link, clicked, lands within ~10s of the actual explanation
+RAG systems can return irrelevant chunks or generate answers that are not supported by the original material.
+
+LectureLens includes several safeguards.
+
+### 1. Similarity Distance Filter
+
+Chunks that are too far from the query are removed before reaching the LLM.
+
+### 2. LLM Refusal Instruction
+
+The LLM is instructed to refuse questions not covered by the retrieved excerpts.
+
+### 3. Citation Validation
+
+If the generated answer contains no usable citation, the response is marked as not grounded and is not presented with source links.
+
+### 4. Source-Type Filtering
+
+PDF retrieval can be restricted to PDF chunks, and video retrieval can be restricted to a particular video.
+
+### 5. Transcript Quality Filtering
+
+Repetitive chunks that may result from speech-recognition hallucinations are removed before indexing.
+
+### 6. Stable Chunk IDs
+
+Deterministic IDs allow re-ingestion to overwrite existing records instead of creating duplicates.
 
 ---
 
-## 9. Note for later (content)
+# 7. Flashcards, Quizzes and PDF Summaries
 
-The strongest on-camera beat here isn't the RAG pipeline — everyone has seen a RAG pipeline.
-It's §6.5: showing the system *refusing* to answer, and explaining why a RAG system that
-never says "I don't know" is a broken RAG system. That's the part nobody demos, and it's
-the part that's actually engineering.
+These are additional learning features built on top of the retrieval infrastructure.
+
+They are not separate vector databases or independent RAG pipelines.
+
+## PDF Summary
+
+1. The system retrieves representative chunks from the selected PDF.
+2. It builds context from those chunks.
+3. The configured LLM receives the context and summary instructions.
+4. The model generates 8–12 simple Roman Hinglish bullet points.
+
+## PDF Flashcards
+
+1. The system retrieves relevant chunks from the selected PDF.
+2. It sends those excerpts to the LLM.
+3. The model generates a requested number of question-and-answer pairs.
+4. The response is expected in a JSON array.
+5. The frontend displays the cards for revision.
+
+## PDF Quiz
+
+1. The system retrieves relevant PDF chunks.
+2. The LLM generates multiple-choice questions.
+3. Each question has four options.
+4. The response includes the correct answer and a short explanation.
+5. The frontend evaluates the student's answers.
+
+The important design principle is that these generated learning materials should remain grounded in the retrieved PDF content.
+
+---
+
+# 8. Technology and Model Reference
+
+| Pipeline stage | Technology / model | Responsibility |
+|---|---|---|
+| YouTube metadata | yt-dlp | Extract video information |
+| Audio download | yt-dlp | Download audio stream |
+| Audio decoding | PyAV | Read audio for transcription |
+| Speech recognition | faster-whisper large-v3 | Convert speech into timestamped text |
+| Transcript storage | JSON | Cache transcript segments |
+| Video chunking | Custom Python logic | Create time-based chunks |
+| PDF extraction | pypdf | Extract page text |
+| PDF chunking | Custom Python logic | Create page-based chunks |
+| Embeddings | SentenceTransformers | Convert text into vectors |
+| Default embedding model | all-MiniLM-L6-v2 | Generate 384-dimensional vectors |
+| Alternative embedding model | BAAI/bge-m3 | Generate 1024-dimensional vectors |
+| Vector database | Qdrant | Store and search embeddings |
+| Similarity metric | Cosine | Find semantically similar chunks |
+| LLM provider | Groq / Gemini | Generate grounded answers |
+| Backend API | FastAPI | Expose application endpoints |
+| Frontend | Streamlit | Provide the student interface |
+
+---
+
+# 9. Important Configuration
+
+The main configuration is controlled through environment variables.
+
+```env
+# Transcription
+YTRAG_WHISPER_MODEL=large-v3
+YTRAG_WHISPER_LANG=en
+YTRAG_WHISPER_DEVICE=auto
+YTRAG_WHISPER_BATCH=8
+YTRAG_WHISPER_BEAM=5
+
+# Video Chunking
+YTRAG_CHUNK_SECONDS=75
+YTRAG_CHUNK_OVERLAP=15
+YTRAG_MIN_CHUNK_WORDS=15
+
+# Embeddings
+YTRAG_EMBED_MODEL=all-MiniLM-L6-v2
+
+# Qdrant
+YTRAG_COLLECTION=dsa_lectures
+
+# Retrieval
+YTRAG_TOP_K=6
+YTRAG_MAX_DISTANCE=0.6
+YTRAG_TITLE_BOOST=0.06
+
+# PDF Chunking
+YTRAG_PDF_CHUNK_CHARS=1000
+YTRAG_PDF_CHUNK_OVERLAP=150
+```
+
+API keys and provider-specific settings are configured separately.
+
+---
+
+# 10. Important Source Files
+
+| File | Responsibility |
+|---|---|
+| `ytrag/playlist.py` | YouTube playlist metadata and audio download |
+| `ytrag/transcribe.py` | faster-whisper transcription and transcript caching |
+| `ytrag/chunk.py` | Timestamp-based video chunking |
+| `ytrag/pdf.py` | PDF extraction and PDF chunking |
+| `ytrag/embed.py` | Embedding model loading and vector generation |
+| `ytrag/index.py` | Qdrant storage, filtering, similarity search and ranking |
+| `ytrag/answer.py` | Context construction, LLM prompts, answer generation and citations |
+| `ytrag/config.py` | Model names, environment variables and RAG configuration |
+| `ytrag/models.py` | Video, Segment and Chunk data structures |
+| `api/main.py` | FastAPI endpoints |
+| `streamlit_app.py` | Student-facing application |
+
+---
+
+# 11. Current Limitations
+
+These are important to understand when extending the architecture.
+
+1. **PDF OCR:** Scanned PDFs and image-only pages are not processed by the current text-extraction pipeline.
+2. **Transcription quality:** faster-whisper can misrecognize technical words, especially in code-switched Hinglish speech.
+3. **Embedding language limitations:** The default MiniLM model is English-focused, so query normalization and title-based ranking help improve Hinglish retrieval.
+4. **No visual video understanding in this pipeline:** The current YouTube RAG pipeline indexes spoken audio transcripts, not slide images, diagrams, or on-screen code.
+5. **Context limitations:** The LLM only receives a limited number of retrieved chunks, so relevant information outside those chunks may not appear in the answer.
+6. **No guaranteed answer correctness:** Similarity and citation checks improve grounding, but they cannot guarantee that every generated statement is correct.
+
+---
+
+# 12. Final End-to-End Understanding
+
+LectureLens can be understood as two major stages.
+
+### Stage A — Knowledge Preparation (Ingestion)
+
+```text
+YouTube / PDF
+      |
+      v
+Extract Text
+      |
+      v
+Create Chunks
+      |
+      v
+Generate Embeddings
+      |
+      v
+Store in Qdrant
+```
+
+This stage is performed when videos or PDFs are added or re-indexed.
+
+### Stage B — Knowledge Retrieval (Question Answering)
+
+```text
+Student Question
+      |
+      v
+Normalize Query
+      |
+      v
+Generate Query Embedding
+      |
+      v
+Search Qdrant
+      |
+      v
+Retrieve Relevant Chunks
+      |
+      v
+Filter and Rank
+      |
+      v
+Send Context to LLM
+      |
+      v
+Generate Grounded Answer
+      |
+      v
+Return Citations
+```
+
+This stage is performed whenever a student asks a question.
+
+**The core idea of LectureLens is simple:**
+
+It does not ask the LLM to search through an entire lecture or PDF every time. It prepares the learning material in advance, stores its meaning as embeddings, retrieves only the relevant portions for each question, and asks the LLM to explain those portions in a student-friendly way.

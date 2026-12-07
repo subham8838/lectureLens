@@ -1,64 +1,429 @@
-# lectureLens
+# LectureLens — Additional Documentation
 
-**Your personal AI study companion — helping you understand concepts, solve doubts, create personalized learning paths, and learn smarter, one step at a time.**
+**Your Personal AI Study Companion**
 
-lectureLens is Sujal's Study Helper Agent. Ask questions in Hinglish or English from your own PDF notes or from a YouTube DSA lecture playlist, get a Hinglish summary, take a quiz, revise with flashcards, and follow a learning path built from your real quiz results.
+**Made by Subham**
 
-Made by Sujal.
+LectureLens is an AI-powered study assistant that helps students understand complex concepts, solve doubts, and learn more efficiently using their own PDF notes and YouTube DSA lectures.
 
-## What it does
+Ask questions in Hinglish or English, get explanations based on your study material, revise through quizzes and flashcards, and follow a personalized learning path.
 
-1. **PDF Notes** — upload a PDF of your notes, get a Hinglish summary (8–12 simple points), and ask any question answered ONLY from that PDF. Citations show file + page. If the notes don't cover it, it says "Ye topic tumhare notes me cover nahi hua."
-2. **YouTube Ask** — ask from a DSA lecture playlist. The answer comes with timestamps, and the video plays **in the same page** — click a timestamp and the embedded player jumps to that exact second. Source: Padho with Pratyush — DSA Playlist on YouTube (Coder Army / Rohit Negi). That playlist is the *source* of the lectures; the app itself is lectureLens.
-3. **Quiz** — MCQs in Hinglish from a PDF, with a score. Below 60% sets a revise reminder for tomorrow.
-4. **Flashcards** — 10 flashcards from a PDF, one card at a time, Flip to see the answer.
-5. **Learning Path + Weak Topics** — built from your actual quiz answers: the questions you got wrong become your weak topics, with a simple 7-day plan (weakest first, revision, quiz again).
-6. **Reminders** — uploading a PDF creates revision reminders for +1, +3 and +7 days.
-7. **Home dashboard** — PDFs uploaded, questions asked, last/best quiz score, reminders due today.
+---
 
-## One-click run (Windows)
+## Features
 
-1. **Unzip correctly.** Extract the zip. If you see `study-helper-agent` inside `study-helper-agent`, open the **inner** folder — the one that contains `streamlit_app.py`. Open ONLY that folder in VS Code.
-2. **First time only, one virtual env.** In the VS Code terminal (`Ctrl + \``), in that inner folder:
-   ```bash
-   uv venv --python 3.11
-   uv sync
-   ```
-   This makes ONE `.venv` folder. Never edit anything inside `.venv`.
-3. **Create `.env` — there is NO `.env.example` file anymore, on purpose.** It confused things before (the key was put in the example file, which the backend never reads). Create a new file in the project folder named **exactly `.env`** (not `.env.txt`) with ONE line, no spaces, no quotes:
-   ```
-   GROQ_API_KEY=your_full_key_here
-   ```
-   Get a free key at https://console.groq.com/keys — it is shown only once, copy it straight away. The masked key on the Groq website is NOT the full key. Never share the full key in chat.
-   (QDRANT_URL / QDRANT_API_KEY are optional — without them the index lives in a local folder `~/.ytrag/qdrant`.)
-4. **Double-click `run.bat`.** That is the whole run step: it starts the backend, starts Streamlit, and opens http://localhost:8501 in your browser. No two terminals needed.
-   On macOS/Linux, run `./run.sh` instead.
-   If you prefer two terminals: Terminal 1 `uv run ytrag serve`, Terminal 2 `uv run streamlit run streamlit_app.py --server.fileWatcherType none`.
-5. **Test in this order.** Home → PDF Notes → upload a small PDF → Get Hinglish summary → Ask `stack kya hota hai?` → YouTube Ask → Quiz → Flashcards → Learning Path → Reminders.
+### 1. PDF Notes — Ask Questions from Your Notes
 
-## If you see "LLM is disabled"
+- Upload your own PDF notes.
+- Generate an 8–12 point Hinglish summary.
+- Ask questions directly from uploaded notes.
+- Get answers grounded in the PDF content.
+- View source citations with PDF filename and page number.
+- If the topic is not covered in the notes, LectureLens responds:
 
-The backend started with no Groq / Gemini key, so it cannot answer (search still works). Fix: stop everything, put the full key in `.env` as above, check with `uv run ytrag preflight` (it should say `GROQ_API_KEY set — pass`), then double-click `run.bat` again.
+  `Ye topic tumhare notes me cover nahi hua.`
 
-## How it works (for the interview / viva)
+### 2. YouTube DSA Playlist — Ask Questions from Lectures
 
-- **RAG, grounded:** questions are embedded, the closest chunks are retrieved from Qdrant, and the LLM answers ONLY from those chunks, with citations. No hits → refusal, never a guessed answer.
-- **Hinglish fix:** the embedding model is English-only, so `stack kya hota hai` used to fail while `What is a stack?` worked. `ytrag/index.py` now strips Hinglish filler words (`kya, hota, hai, batao, samjhao, ka, ki, ke`…) before embedding, so both questions search for the same topic word. `ask_pdf` also retries with a looser distance limit if the first search finds nothing.
-- **Split processes:** Streamlit is a light HTTP client only — it never imports `ytrag`, `sentence-transformers`, `torch` or `transformers`. That is the fix for the old `torchvision` tracebacks. The FastAPI backend (`api/main.py`, API only at http://127.0.0.1:8000, `GET /` returns JSON) loads the embedding model and talks to the LLM. `torchvision` is deliberately NOT a dependency.
-- **Stack:** Python, FastAPI, Streamlit, Qdrant (local), `all-MiniLM-L6-v2` embeddings, Groq `openai/gpt-oss-120b`, `pypdf` for PDF text, spaced-revision reminders in `~/.ytrag/reminders.json`.
+Learn from the **Padho with Pratyush — DSA Playlist (Coder Army / Rohit Negi)**.
 
-## API (backend, http://127.0.0.1:8000)
+- Ask questions about concepts explained in the playlist.
+- Get answers based on lecture transcripts.
+- Receive source references with video titles and timestamps.
+- Jump directly to the relevant explanation using the embedded YouTube player.
+- Ask questions in Hinglish or English.
 
-`GET /` (JSON only), `/health`, `/meta`, `/stats`, `POST /search`, `POST /ask`, `POST /pdf/upload`, `POST /pdf/ask`, `POST /pdf/summarize`, `POST /pdf/quiz`, `POST /pdf/flashcards`, `GET /reminders`, `POST /reminders/{id}/done`.
+LectureLens processes lecture audio into timestamped transcripts and makes the content searchable using RAG.
 
-CLI equivalents: `uv run ytrag ingest-pdf --file "DSA-Notes.pdf"`, `summarize-pdf`, `ask-pdf`, `quiz-pdf`, `remind`, `remind-done <id>`.
+### 3. AI Quiz
 
-## Files
+- Generate multiple-choice questions from uploaded PDF notes.
+- Questions are presented in Hinglish.
+- Check your answers and track your score.
+- If your score is below 60%, a revision reminder is scheduled for the next day.
 
-- `streamlit_app.py` — the whole lectureLens UI (dark, single app, no backend status panel)
-- `api/main.py` — FastAPI backend, API only
-- `ytrag/pdf.py`, `ytrag/reminder.py`, `ytrag/answer.py`, `ytrag/index.py` — PDF chunking, reminders, grounded answers, Hinglish search fix
-- `run.bat` / `run.sh` — one-click run
-- `.streamlit/config.toml` — `fileWatcherType = "none"` + dark theme
+### 4. AI Flashcards
 
-No real API keys are stored in this repo. `.env` is ignored by `.gitignore` — keep your own `.env` file when you copy this folder to a new PC.
+- Generate 10 flashcards from PDF notes.
+- View one flashcard at a time.
+- Flip each card to reveal its answer.
+- Use flashcards for quick revision.
+
+### 5. Personalized Learning Path
+
+LectureLens uses your actual quiz performance to identify weak topics.
+
+- Incorrect answers help identify topics that need improvement.
+- Weak topics are used to create a simple 7-day learning plan.
+- Focus your revision on concepts that need more practice.
+
+### 6. Smart Revision Reminders
+
+LectureLens helps you maintain a regular revision schedule.
+
+After uploading a PDF, revision reminders are scheduled for:
+
+- 1 day later
+- 3 days later
+- 7 days later
+
+You can view pending reminders and mark them as completed.
+
+### 7. Home Dashboard
+
+Track your learning activity from one place.
+
+The dashboard displays:
+
+- Total PDFs uploaded.
+- Total questions asked.
+- Last quiz score.
+- Best quiz score.
+- Reminders due today.
+
+---
+
+## How LectureLens Works
+
+LectureLens uses Retrieval-Augmented Generation (RAG) to answer questions from your learning material.
+
+### YouTube Pipeline
+
+1. **Playlist Extraction:** `yt-dlp` fetches video information, including video IDs, titles, and durations.
+2. **Audio Download:** `yt-dlp` downloads the best available audio from each video.
+3. **Transcription:** `faster-whisper` with the `large-v3` model converts audio into timestamped text.
+4. **Chunking:** The transcript is divided into smaller time-based chunks while preserving timestamps.
+5. **Embedding Generation:** `sentence-transformers` converts transcript chunks into numerical vectors using the default `all-MiniLM-L6-v2` model.
+6. **Vector Storage:** Qdrant stores the embeddings along with transcript text and video metadata.
+7. **Retrieval:** When a student asks a question, LectureLens searches Qdrant for relevant lecture chunks.
+8. **Answer Generation:** The retrieved context is sent to the configured LLM provider to generate a grounded answer.
+9. **Citations:** The answer includes references to the original video and relevant timestamps.
+
+### PDF Pipeline
+
+1. Upload a PDF.
+2. Extract text page by page using `pypdf`.
+3. Divide the extracted text into smaller chunks while preserving page numbers.
+4. Generate embeddings using `all-MiniLM-L6-v2`.
+5. Store the vectors and PDF metadata in Qdrant.
+6. Retrieve relevant chunks when a student asks a question.
+7. Generate an answer using the retrieved context and the configured LLM.
+8. Display citations containing the PDF filename and page number.
+
+For more detailed technical information about the internal RAG architecture, models, retrieval, and processing stages, see `RAGPLAN.md`.
+
+---
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Frontend | Streamlit |
+| Backend | FastAPI |
+| Programming Language | Python |
+| YouTube Extraction | yt-dlp |
+| Audio Transcription | faster-whisper |
+| Transcription Model | Whisper large-v3 |
+| Audio Decoding | PyAV |
+| PDF Processing | pypdf |
+| Embedding Framework | sentence-transformers |
+| Default Embedding Model | all-MiniLM-L6-v2 |
+| Vector Database | Qdrant |
+| LLM Providers | Groq / Gemini |
+| Video Playback | YouTube IFrame API |
+| Environment Management | uv |
+
+---
+
+## Project Structure
+
+```text
+study-helper-agent/
+│
+├── streamlit_app.py
+│
+├── api/
+│   └── main.py
+│
+├── ytrag/
+│   ├── transcribe.py
+│   ├── playlist.py
+│   ├── chunk.py
+│   ├── embed.py
+│   ├── index.py
+│   ├── answer.py
+│   ├── pdf.py
+│   ├── reminder.py
+│   └── config.py
+│
+├── .streamlit/
+│   └── config.toml
+│
+├── run.bat
+├── run.sh
+├── pyproject.toml
+├── uv.lock
+├── RAGPLAN.md
+└── README_ADDITIONS.md
+```
+
+### Important File Responsibilities
+
+| File | Responsibility |
+|---|---|
+| `streamlit_app.py` | Student-facing application |
+| `api/main.py` | FastAPI backend and API endpoints |
+| `ytrag/transcribe.py` | YouTube audio transcription |
+| `ytrag/playlist.py` | YouTube playlist processing |
+| `ytrag/chunk.py` | Transcript chunking |
+| `ytrag/embed.py` | Embedding generation |
+| `ytrag/index.py` | Qdrant indexing and retrieval |
+| `ytrag/answer.py` | LLM answer generation and citations |
+| `ytrag/pdf.py` | PDF extraction and study features |
+| `ytrag/reminder.py` | Revision reminders |
+| `ytrag/config.py` | Application configuration |
+
+---
+
+## Installation and Setup
+
+### Prerequisites
+
+- Windows, macOS, or Linux.
+- Python 3.11.
+- `uv` package manager.
+- Groq API key or a supported Gemini API key.
+
+### Step 1: Extract the Project
+
+Extract the downloaded ZIP file.
+
+Open the inner `study-helper-agent` directory containing:
+
+```text
+streamlit_app.py
+```
+
+Open this directory in VS Code or your terminal.
+
+### Step 2: Create the Virtual Environment
+
+```bash
+uv venv --python 3.11
+```
+
+### Step 3: Install Dependencies
+
+```bash
+uv sync
+```
+
+### Step 4: Configure API Keys
+
+Create a `.env` file in the project root.
+
+Add your Groq API key:
+
+```env
+GROQ_API_KEY=your_full_key_here
+```
+
+Alternatively, configure a Gemini API key if you want to use Gemini.
+
+Optional Qdrant Cloud configuration:
+
+```env
+QDRANT_URL=your_qdrant_url
+QDRANT_API_KEY=your_qdrant_api_key
+```
+
+**Note:** Qdrant Cloud configuration is optional. Without it, LectureLens uses local Qdrant storage at:
+
+```text
+~/.ytrag/qdrant
+```
+
+Never commit your `.env` file or expose your API keys publicly.
+
+### Step 5: Start LectureLens
+
+**Windows:**
+
+Double-click:
+
+```text
+run.bat
+```
+
+**macOS / Linux:**
+
+```bash
+./run.sh
+```
+
+The launcher starts the backend and Streamlit frontend and opens the application in your browser.
+
+Open:
+
+```text
+http://localhost:8501
+```
+
+---
+
+## Backend and Frontend
+
+LectureLens uses two separate application processes.
+
+| Service | Address | Responsibility |
+|---|---|---|
+| FastAPI Backend | `http://127.0.0.1:8000` | RAG processing and API |
+| Streamlit Frontend | `http://localhost:8501` | Student interface |
+
+The Streamlit application acts as a lightweight HTTP client. It does not directly load the heavy RAG dependencies such as PyTorch, Transformers, or Sentence Transformers.
+
+The backend handles embedding generation, retrieval, and LLM communication.
+
+---
+
+## API Endpoints
+
+### General
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | API information |
+| GET | `/health` | Backend health check |
+| GET | `/meta` | Application metadata |
+| GET | `/stats` | Application statistics |
+
+### RAG and Search
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/search` | Search relevant content |
+| POST | `/ask` | Ask questions using RAG |
+
+### PDF Features
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/pdf/upload` | Upload and process PDF |
+| POST | `/pdf/ask` | Ask questions from PDF |
+| POST | `/pdf/summarize` | Generate PDF summary |
+| POST | `/pdf/quiz` | Generate PDF quiz |
+| POST | `/pdf/flashcards` | Generate PDF flashcards |
+
+### Reminders
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/reminders` | Get revision reminders |
+| POST | `/reminders/{id}/done` | Mark a reminder as completed |
+
+---
+
+## CLI Commands
+
+LectureLens also supports command-line operations.
+
+### Ingest a PDF
+
+```bash
+uv run ytrag ingest-pdf --file "DSA-Notes.pdf"
+```
+
+### Summarize a PDF
+
+```bash
+uv run ytrag summarize-pdf --file "DSA-Notes.pdf"
+```
+
+### Ask a Question from a PDF
+
+```bash
+uv run ytrag ask-pdf --file "DSA-Notes.pdf"
+```
+
+### Generate a PDF Quiz
+
+```bash
+uv run ytrag quiz-pdf --file "DSA-Notes.pdf"
+```
+
+### Create a Revision Reminder
+
+```bash
+uv run ytrag remind
+```
+
+### Mark a Reminder as Completed
+
+```bash
+uv run ytrag remind-done <id>
+```
+
+---
+
+## Troubleshooting
+
+### 1. LLM Is Disabled
+
+If the application displays an LLM-disabled message, check whether a valid Groq or Gemini API key is configured.
+
+Run:
+
+```bash
+uv run ytrag preflight
+```
+
+### 2. Qdrant Configuration
+
+If `QDRANT_URL` and `QDRANT_API_KEY` are not configured, the application uses local Qdrant storage.
+
+### 3. Application Does Not Start
+
+Check that:
+
+- Python 3.11 is installed.
+- Dependencies were installed using `uv sync`.
+- The `.env` file contains a valid API key.
+- The required ports are available.
+
+### 4. PDF Content Is Missing
+
+The current PDF pipeline extracts embedded text. Scanned or image-only pages are not processed using OCR.
+
+### 5. YouTube Transcription Language
+
+Whisper uses English by default. For lectures containing Hindi and English, test the language configuration with:
+
+```bash
+uv run ytrag langtest
+```
+
+Choose the appropriate configuration based on transcription quality.
+
+---
+
+## Important Notes
+
+- The default embedding model is `all-MiniLM-L6-v2`.
+- `BAAI/bge-m3` is supported as an alternative embedding model, not the default.
+- Changing the embedding model requires reindexing existing content.
+- Local Qdrant storage is used unless Qdrant Cloud is configured.
+- YouTube answers are based on timestamped audio transcripts.
+- PDF answers are based on extracted PDF text.
+- The current PDF pipeline does not include OCR.
+- A valid supported LLM API key is required for AI-generated answers.
+
+---
+
+## Project Information
+
+**Project Name:** LectureLens  
+**Project Type:** AI-Powered Study Helper Agent  
+**Core Technology:** Retrieval-Augmented Generation (RAG)  
+**Made by:** Subham
+
+**GitHub:** https://github.com/subham8838/lectureLens
