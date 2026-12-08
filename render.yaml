@@ -1,0 +1,28 @@
+# lectureLens — Render deploy (2 free web services, no database)
+
+services:
+  # 1) FastAPI backend — embeddings + Groq LLM. API only, no web UI.
+  - type: web
+    name: lecturelens-backend
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.12
+      - key: GROQ_API_KEY
+        sync: false # set it in the Render dashboard (never commit a key)
+
+  # 2) Streamlit frontend — light HTTP client only, talks to the backend.
+  - type: web
+    name: lecturelens-frontend
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run streamlit_app.py --server.port $PORT --server.address 0.0.0.0 --server.fileWatcherType none
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.12
+      - key: LECTURELENS_API_URL
+        sync: false # set to the backend URL, e.g. https://lecturelens-backend.onrender.com
